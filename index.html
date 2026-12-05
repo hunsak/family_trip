@@ -232,6 +232,17 @@
   .cm-add{display:flex;gap:8px;}
   .cm-msg{min-height:18px;font-size:12.5px;color:var(--coral);margin:8px 2px 0;}
   /* category summary */
+  .day-bars{margin-top:22px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);}
+  .day-bars h3{font-size:14px;margin:0 0 10px;color:var(--ink);border-bottom:1px solid var(--line);padding-bottom:8px;}
+  .day-bar{display:grid;grid-template-columns:62px 1fr auto;align-items:center;gap:8px;padding:5px 0;font-size:12.5px;cursor:pointer;}
+  .day-bar .d{color:var(--ink-dim);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .day-bar .track{height:10px;border-radius:6px;background:color-mix(in srgb, var(--line) 70%, transparent);overflow:hidden;}
+  .day-bar .fill{height:100%;border-radius:6px;background:linear-gradient(90deg, color-mix(in srgb, var(--coral) 70%, transparent), var(--coral));}
+  .day-bar.pre .fill{background:linear-gradient(90deg, color-mix(in srgb, var(--navy) 60%, transparent), var(--navy));}
+  .day-bar .a{font-variant-numeric:tabular-nums;font-weight:700;color:var(--ink);font-size:12.5px;}
+  .day-bars .avg{margin-top:8px;font-size:12px;color:var(--ink-dim);text-align:right;}
+  .copy-summary{display:block;width:100%;margin-top:14px;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:14px;font-weight:700;cursor:pointer;box-shadow:var(--shadow);}
+  .copy-summary.done{background:var(--coral);border-color:var(--coral);color:#fff;}
   .cat-summary{margin-top:22px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);}
   .cat-summary h3{font-size:14px;margin:0 0 12px;color:var(--ink);border-bottom:1px solid var(--line);padding-bottom:8px;}
   .cat-summary-body{display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
@@ -948,6 +959,18 @@
     return null;
   }
 
+  function tripDdayText(){
+    var days = state.trip.days;
+    if (!days || !days.length || !/^\d{4}-\d{2}-\d{2}$/.test(days[0].date)) return '';
+    var toDate = function(s){ var p = s.split('-'); return new Date(+p[0], +p[1]-1, +p[2]); };
+    var today = toDate(todayStr());
+    var first = toDate(days[0].date), last = toDate(days[days.length-1].date);
+    var diff = Math.round((first - today) / 86400000);
+    if (diff > 0) return ' · D-' + diff;
+    if (today <= last) return ' · 여행 ' + (Math.round((today - first) / 86400000) + 1) + '일째';
+    return ' · 다녀온 여행';
+  }
+
   function renderCurrentView(){
     document.getElementById('tripTitle').textContent = state.trip.title || '여행일지';
     var content = document.getElementById('content');
@@ -959,7 +982,7 @@
       document.getElementById('tripSub').textContent = '일정을 불러오세요';
       return;
     }
-    document.getElementById('tripSub').textContent = hasDays ? (state.trip.days.length + '일 일정') : '준비물 목록';
+    document.getElementById('tripSub').textContent = hasDays ? (state.trip.days.length + '일 일정' + tripDdayText()) : '준비물 목록';
 
     if (state.selected === '__TOTAL__'){
       renderTotal(content);
@@ -1475,6 +1498,11 @@
       html += '</ul><div class="day-subtotal">소계: '+formatWon(daySum)+'</div></section>';
       grand += daySum;
     });
+    var dayTotals = state.trip.days.map(function(day){
+      var dayExp = state.expenses[day.date] || {};
+      var sum = Object.keys(dayExp).reduce(function(n,k){ var v = dayExp[k]; return n + ((v && v.amount && !v.skip) ? (Number(v.amount)||0) : 0); }, 0);
+      return { date: day.date, label: day.label, sum: sum };
+    });
     var preSum = 0;
     if (state.prepaid.length){
       html += '<section class="total-day prepaid"><h3>사전 예약·지불 항목</h3><ul>';
@@ -1490,9 +1518,57 @@
       html = '<div class="empty">아직 입력된 경비가 없습니다.<br>일정 화면에서 금액을 입력해 보세요.</div>';
     } else {
       html += '<div class="grand-total"><span>총 합계</span><span>'+formatWon(grand)+'</span></div>';
+      html += renderDayBars(dayTotals, preSum);
       html += renderCategorySummary(catSums, grand);
+      html += '<button class="copy-summary" id="copySummaryBtn">경비 정리 복사하기</button>';
     }
     content.innerHTML = html;
+    content.querySelectorAll('.day-bar[data-date]').forEach(function(el){
+      el.onclick = function(){ state.selected = el.dataset.date; renderTabs(); renderCurrentView(); window.scrollTo(0,0); };
+    });
+    var cbtn = document.getElementById('copySummaryBtn');
+    if (cbtn) cbtn.onclick = function(){
+      copyToClipboard(buildExpenseText(dayTotals, preSum, catSums, grand)).then(function(ok){
+        cbtn.textContent = ok ? '복사됨 ✓ 메신저에 붙여넣기 하세요' : '복사 실패';
+        cbtn.classList.toggle('done', !!ok);
+        setTimeout(function(){ cbtn.textContent = '경비 정리 복사하기'; cbtn.classList.remove('done'); }, 2500);
+      });
+    };
+  }
+
+  function shortDayLabel(day){
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.date || '');
+    return m ? (+m[2]) + '/' + (+m[3]) : (day.label || '').slice(0, 6);
+  }
+
+  function renderDayBars(dayTotals, preSum){
+    var spent = dayTotals.filter(function(d){ return d.sum > 0; });
+    if (!spent.length && !preSum) return '';
+    var max = Math.max.apply(null, dayTotals.map(function(d){ return d.sum; }).concat([preSum, 1]));
+    var h = '<section class="day-bars"><h3>일자별 지출</h3>';
+    if (preSum) h += '<div class="day-bar pre"><span class="d">사전 예약</span><span class="track"><span class="fill" style="display:block;width:'+(preSum/max*100).toFixed(1)+'%"></span></span><span class="a">'+formatWon(preSum)+'</span></div>';
+    dayTotals.forEach(function(d){
+      h += '<div class="day-bar" data-date="'+escapeHtml(d.date)+'"><span class="d">'+escapeHtml(shortDayLabel(d))+'</span><span class="track"><span class="fill" style="display:block;width:'+(d.sum/max*100).toFixed(1)+'%"></span></span><span class="a">'+(d.sum ? formatWon(d.sum) : '-')+'</span></div>';
+    });
+    if (spent.length) {
+      var avg = Math.round(spent.reduce(function(n,d){ return n + d.sum; }, 0) / spent.length);
+      h += '<div class="avg">지출한 날 하루 평균 '+formatWon(avg)+'</div>';
+    }
+    return h + '</section>';
+  }
+
+  function buildExpenseText(dayTotals, preSum, catSums, grand){
+    var lines = ['[' + (state.trip.title || '여행') + ' 경비 정리]'];
+    if (preSum) lines.push('사전 예약: ' + formatWon(preSum));
+    dayTotals.forEach(function(d){ if (d.sum) lines.push([shortDayLabel(d), (d.label || '').replace(/^\S*\d+[\/\.-]\d+\S*\s*/, '')].filter(Boolean).join(' ') + ': ' + formatWon(d.sum)); });
+    var cats = Object.keys(catSums).filter(function(c){ return catSums[c] > 0; }).sort(function(a,b){ return catSums[b] - catSums[a]; });
+    if (cats.length){
+      lines.push('');
+      lines.push('구분별: ' + cats.map(function(c){ return c + ' ' + formatWon(catSums[c]); }).join(', '));
+    }
+    lines.push('');
+    lines.push('총 합계: ' + formatWon(grand));
+    return lines.join('\n');
   }
 
   function renderPrepaidList(){
