@@ -495,6 +495,58 @@
       .replace(/\s+/g,'_')
       .slice(0,60) || 'trip';
   }
+  // ---------- 일정·준비물 키 ----------
+  // 예전에는 "날짜_시간_순번", 준비물은 배열 순번을 키로 써서 md를 고치면 금액·체크가 다른 항목으로 밀렸다.
+  // 이제는 내용(시간+일정 이름, 구분+준비물 이름)으로 키를 만든다. 예전 키는 migrateKeys()가 옮긴다.
+  function shortHash(str){
+    var h = 5381;
+    for (var i = 0; i < str.length; i++){ h = ((h << 5) + h + str.charCodeAt(i)) >>> 0; }
+    return h.toString(36);
+  }
+  function assignStableKeys(days, packing){
+    days.forEach(function(day){
+      var seen = {};
+      day.items.forEach(function(item, idx){
+        var k = day.date + '_' + item.time + '_h' + shortHash(item.text);
+        seen[k] = (seen[k] || 0) + 1;
+        item.id = seen[k] > 1 ? k + '_' + seen[k] : k;
+        item.legacyId = day.date + '_' + item.time + '_' + idx;
+      });
+    });
+    var seenP = {};
+    packing.forEach(function(item, idx){
+      var k = 'k' + shortHash((item.category || '') + '|' + item.text);
+      seenP[k] = (seenP[k] || 0) + 1;
+      item.key = seenP[k] > 1 ? k + '_' + seenP[k] : k;
+      item.legacyIdx = String(idx);
+    });
+  }
+  function migrateKeys(snap){
+    if (!snap) return snap;
+    var trip = state.trip;
+    if (snap.expenses){
+      trip.days.forEach(function(day){
+        var dayExp = snap.expenses[day.date];
+        if (!dayExp) return;
+        day.items.forEach(function(item){
+          if (!item.legacyId || !dayExp.hasOwnProperty(item.legacyId)) return;
+          var v = dayExp[item.legacyId];
+          if (v && v.adhoc) return; // 즉흥 지출은 원래 고유 키라 그대로
+          if (!dayExp.hasOwnProperty(item.id)) dayExp[item.id] = v;
+          delete dayExp[item.legacyId];
+        });
+      });
+    }
+    if (snap.packing){
+      trip.packing.forEach(function(item){
+        if (!snap.packing.hasOwnProperty(item.legacyIdx)) return;
+        if (!snap.packing.hasOwnProperty(item.key)) snap.packing[item.key] = snap.packing[item.legacyIdx];
+        delete snap.packing[item.legacyIdx];
+      });
+    }
+    return snap;
+  }
+
   function computeTripId(trip){
     if (trip.explicitId) return sanitizeSlug(trip.explicitId);
     var base = (trip.title || 'trip') + (trip.days[0] ? ('_' + trip.days[0].date.replace(/-/g,'')) : '');
@@ -557,7 +609,15 @@
         continue;
       }
       if (mode === 'day' && current && current.items.length && (m = line.match(/^주소\s*[:：]\s*(.+)$/))) {
-        current.items[current.items.length - 1].address = m[1].trim();
+        var last = current.items[current.items.length - 1];
+        var addr = m[1].trim();
+        var addrTag = addr.match(/\s#(\S+)\s*$/);
+        if (addrTag){
+          // 주소 줄 끝에 붙은 #태그도 그 일정의 지출 구분으로 인정
+          if (!last.category) last.category = addrTag[1];
+          addr = addr.slice(0, addrTag.index).trim();
+        }
+        last.address = addr;
         continue;
       }
       if (mode === 'packing' && (m = line.match(/^-\s+(?:\[([ xX])\]\s+)?(.+)$/))) {
@@ -567,6 +627,7 @@
     }
     days.forEach(function(d){ d.items.sort(function(a,b){ return a.time.localeCompare(b.time); }); });
     days.sort(function(a,b){ return a.date.localeCompare(b.date); });
+    assignStableKeys(days, packing);
     var trip = { title: title, explicitId: explicitId, days: days, packing: packing };
     trip.id = computeTripId(trip);
     return trip;
@@ -593,6 +654,8 @@
       state.packing = (entry && entry.packing) || {};
       state.categories = (entry && entry.categories) || [];
       state.base = (entry && entry.base) ? entry.base : snapshotClone();
+      migrateKeys(state);
+      migrateKeys(state.base);
     }catch(e){
       state.expenses = {};
       state.prepaid = [];
@@ -756,6 +819,7 @@
 
   // 서버에서 받은 값을 내 변경분은 유지한 채 합치고, 기준(base)을 서버 값으로 갱신
   function adoptRemote(remote){
+    remote = migrateKeys(clone(remote));
     var before = stable(snapshotState());
     var merged = threeWay(state.base, snapshotState(), remote);
     state.expenses = merged.expenses;
@@ -833,7 +897,7 @@
   // 저장 직전에 항상 최신 서버 값을 받아 내 변경분만 얹어서 올림 (다른 기기 변경을 덮어쓰지 않음)
   function attemptSave(n){
     return githubGet().then(function(remote){
-      var remoteSnap = remote || snapshotClone();
+      var remoteSnap = remote ? migrateKeys(remote) : snapshotClone();
       var merged = threeWay(state.base, snapshotState(), remoteSnap);
       var payload = { updatedAt: new Date().toISOString(), expenses: merged.expenses, prepaid: merged.prepaid, packing: merged.packing, categories: merged.categories };
       return githubPut(payload).then(function(){ return payload; });
@@ -925,8 +989,9 @@
 
   // 상태: 'none'(미정) -> 'packed'(이번에 챙김) -> 'skip'(이번엔 일부러 안챙김) -> 'none' 순환
   function packingStatus(idx, item){
-    if (!state.packing.hasOwnProperty(idx)) return item.defaultChecked ? 'packed' : 'none';
-    var v = state.packing[idx];
+    var key = item.key;
+    if (!state.packing.hasOwnProperty(key)) return item.defaultChecked ? 'packed' : 'none';
+    var v = state.packing[key];
     if (v === true) return 'packed';
     if (v === 'skip') return 'skip';
     return 'none';
@@ -985,7 +1050,7 @@
         var item = state.trip.packing[idx];
         var cur = packingStatus(idx, item);
         var next = nextPackingStatus(cur);
-        state.packing[idx] = packingStatusValue(next);
+        state.packing[item.key] = packingStatusValue(next);
         scheduleSave();
         renderPacking(content);
       });
@@ -1132,7 +1197,7 @@
         text: item.text,
         category: item.category,
         address: item.address,
-        id: day.date + '_' + item.time + '_' + idx
+        id: item.id
       };
     });
     var adhocItems = Object.keys(dayExp).filter(function(id){
@@ -1483,6 +1548,10 @@
   }
   function closeSettings(){
     document.getElementById('settingsModal').classList.add('hidden');
+    // 이름도 금액도 없이 추가만 해 둔 사전지불 항목은 저장하지 않음
+    var before = state.prepaid.length;
+    state.prepaid = state.prepaid.filter(function(p){ return (p.name && p.name.trim()) || Number(p.amount) > 0; });
+    if (state.prepaid.length !== before){ renderPrepaidList(); scheduleSave(); renderCurrentView(); }
   }
 
   document.getElementById('settingsBtn').onclick = openSettings;
@@ -1632,7 +1701,14 @@
   document.getElementById('addPrepaidBtn').onclick = function(){
     state.prepaid.push({ id: uid(), name:'', category:'', amount:0 });
     renderPrepaidList();
+    var inputs = document.querySelectorAll('#prepaidList .p-name');
+    if (inputs.length) inputs[inputs.length - 1].focus();
   };
+
+  // ---------- 오프라인에서도 열리도록 서비스 워커 등록 ----------
+  if ('serviceWorker' in navigator && location.protocol !== 'file:'){
+    navigator.serviceWorker.register('./sw.js').catch(function(){});
+  }
 
   // ---------- boot ----------
   loadLocal();
